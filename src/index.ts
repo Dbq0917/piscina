@@ -529,6 +529,10 @@ class ThreadPool {
 
   _onWorkerAvailable (workerInfo : WorkerInfo) : void {
     let workers: PiscinaWorker[] | null = null;
+    // The worker whose completion/ready event triggered this drain is the
+    // cheapest candidate for the first head task (O(1) event affinity); clear
+    // it after one attempt so later tasks go through the ordered selection.
+    let preferredWorker: WorkerInfo | null = workerInfo;
     while ((this.taskQueue.size > 0 || this.skipQueue.length > 0)) {
       // The skipQueue will have tasks that we previously shifted off
       // the task queue but had to skip over... we have to make sure
@@ -536,12 +540,13 @@ class ThreadPool {
       const taskInfo = this.skipQueue.shift() ||
                        this.taskQueue.shift() as TaskInfo;
 
-      if (workers == null) {
+      if (workers == null && this.options.loadBalancer != null) {
         workers = [...this.workers.readyItems, ...this.workers.pendingItems]
           .map(workerInfo => workerInfo.interface);
       }
 
-      const distributed = this._distributeTask(taskInfo, workers);
+      const distributed = this._distributeTask(taskInfo, workers, preferredWorker);
+      preferredWorker = null;
 
       if (distributed) {
         // If task was distributed, we should continue to distribute more tasks
@@ -587,25 +592,88 @@ class ThreadPool {
     }
   }
 
-  _distributeTask (task: TaskInfo, workers: PiscinaWorker[]): boolean {
+  _isDefaultCandidate (workerInfo : WorkerInfo) : boolean {
+    if (workerInfo.destroyed || workerInfo.terminating || !workerInfo.isReady()) {
+      return false;
+    }
+    // The default balancer's first rule selects any worker with usage 0.
+    // That same condition keeps an abortable task on a whole thread: a worker
+    // running an abortable task reports Infinity usage and is never picked.
+    return workerInfo.currentUsage() === 0;
+  }
+
+  _selectDefaultWorker (
+    task : TaskInfo,
+    preferredWorker : WorkerInfo | null,
+    readyOnly : boolean
+  ) : WorkerInfo | null {
+    if (preferredWorker != null && this._isDefaultCandidate(preferredWorker)) {
+      return preferredWorker;
+    }
+
+    // Direct WorkerInfo scan with the same rules as LeastBusyBalancer, but
+    // without allocating the per-access interface proxies on the hot path.
+    // The drain order is ready-then-pending (matching the legacy snapshot);
+    // the immediate submit path only considers ready workers.
+    const ordered = readyOnly
+      ? [...this.workers.readyItems]
+      : [...this.workers.readyItems, ...this.workers.pendingItems];
+    const maximumUsage = this.options.concurrentTasksPerWorker;
+    const abortable = task.abortSignal != null;
+    let candidate : WorkerInfo | null = null;
+    let checkpoint = maximumUsage;
+    for (const workerInfo of ordered) {
+      const usage = workerInfo.currentUsage();
+      if (usage === 0) {
+        candidate = workerInfo;
+        break;
+      }
+      if (workerInfo.isRunningAbortableTask()) {
+        continue;
+      }
+      if (!abortable && usage < checkpoint) {
+        candidate = workerInfo;
+        checkpoint = usage;
+      }
+    }
+    return candidate;
+  }
+
+  _distributeTask (
+    task: TaskInfo,
+    workers: PiscinaWorker[] | null,
+    preferredWorker: WorkerInfo | null = null,
+    readyOnly: boolean = false
+  ): boolean {
     // We need to verify if the task is aborted already
     if (task.aborted) return true;
 
-    const candidate = this.balancer(task.interface, workers);
-
-    // Seeking for a real worker instead of customized one
-    if (candidate != null && candidate[kWorkerData] != null) {
-      task.started = performance.now();
-      const workerInfo = candidate[kWorkerData];
-      if (workerInfo.postTask(task)) {
-        this._publishTaskStart(task, workerInfo);
-      }
-      this._maybeDrain();
-      // If candidate, let's try to distribute more tasks
-      return true;
+    let workerInfo : WorkerInfo | null;
+    if (this.options.loadBalancer != null) {
+      // A user-supplied balancer owns the choice and must receive the full
+      // worker list exactly as before. The drain path reuses its snapshot;
+      // the immediate submit path builds the ready-only list here.
+      const list = workers ??
+        [...this.workers.readyItems].map(readyWorker => readyWorker.interface);
+      const candidate = this.balancer(task.interface, list);
+      workerInfo = candidate != null && candidate[kWorkerData] != null
+        ? candidate[kWorkerData]
+        : null;
+    } else {
+      workerInfo = this._selectDefaultWorker(task, preferredWorker, readyOnly);
     }
 
-    return false;
+    if (workerInfo == null) {
+      return false;
+    }
+
+    task.started = performance.now();
+    if (workerInfo.postTask(task)) {
+      this._publishTaskStart(task, workerInfo);
+    }
+    this._maybeDrain();
+    // If a worker was selected, the caller keeps draining the queue.
+    return true;
   }
 
   _returnUndistributedTask (task: TaskInfo, toTail = false) : void {
@@ -767,8 +835,7 @@ class ThreadPool {
       return ret;
     }
 
-    const workers = [...this.workers.readyItems].map(workerInfo => workerInfo.interface);
-    const distributed = this._distributeTask(taskInfo, workers);
+    const distributed = this._distributeTask(taskInfo, null, null, true);
 
     if (!distributed) {
       // We spawn if possible
@@ -804,7 +871,6 @@ class ThreadPool {
      * immediately in order to provide back pressure to the task source.
      */
     const { maxCapacity, } = this;
-    const currentUsage = this.workers.getCurrentUsage();
     const maxQueueSize = this.options.maxQueue;
     const queueSize = this.publicInterface.queueSize;
 
@@ -824,10 +890,16 @@ class ThreadPool {
     // Attempting to provide a similar behaviour to a Writable stream
     // if maxquesize is already reached, let's attempt to inform that the
     // queue needs drain before handling more tasks
-    if (maxCapacity === currentUsage && queueSize === maxQueueSize) {
-      this._needsDrain = true;
-      queueMicrotask(() => this.publicInterface.emit('needsDrain'));
-    } 
+    // The backpressure check only matters for a finite queue cap; with the
+    // default Infinity the equality below is never true, so skip the O(threads)
+    // usage scan that runs on every task completion/dispatch.
+    if (maxQueueSize !== Infinity) {
+      const currentUsage = this.workers.getCurrentUsage();
+      if (maxCapacity === currentUsage && queueSize === maxQueueSize) {
+        this._needsDrain = true;
+        queueMicrotask(() => this.publicInterface.emit('needsDrain'));
+      }
+    }
   }
 
   async destroy (cause?: unknown) {

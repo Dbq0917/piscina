@@ -757,6 +757,27 @@ for (let i = 0; i < 10; i++) {
 }
 ```
 
+#### Backlog load test
+
+`benchmark/queue/backlog-load.js` exercises the large-backlog path end to end:
+it measures head-dequeue cost at 1,000 and 20,000 queued tasks for both
+built-in queues, accounts resident memory separately for the worker threads
+and the backlog (in isolated GC'd child processes), checks that backlog and
+`maxQueue` counts only tasks not yet dispatched, and compares single-delivery
+cost at 4 and 16 threads.
+
+```bash
+npm run benchmark:backlog
+# optional: BACKLOG=20000 REPEAT=3 REPORT_FILE=/tmp/report.json npm run benchmark:backlog
+```
+
+The script prints `[PASS]`/`[FAIL]` gates (dequeue at 20k under 20 µs with
+less than 20% growth from 1k to 20k, bounded queue backing memory, RSS
+within the budget of the reference `FixedQueue`, exact undispatched-only
+accounting, and no 16-thread regression versus 4 threads) and writes a JSON
+report to `artifacts/backlog-load-report.json`. A before/after run against a
+checkout of the previous code can use `DIST_ROOT=/path/to/checkout`.
+
 ## Current Limitations (Things we're working on / would love help with)
 
 - Improved Documentation
