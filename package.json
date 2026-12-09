@@ -27,7 +27,8 @@
     "benchmark:simple:default": "node --allow-natives-syntax benchmark/index.js --scope simple",
     "benchmark:simple:async": "node --allow-natives-syntax benchmark/index.js --scope simple:async",
     "benchmark:startup": "node --allow-natives-syntax benchmark/index.js --scope startup",
-    "benchmark:queue": "node --allow-natives-syntax benchmark/index.js --scope queue"
+    "benchmark:queue": "node --allow-natives-syntax benchmark/index.js --scope queue",
+    "benchmark:cancel": "node benchmark/queue/cancel-load.js"
   },
   "repository": {
     "type": "git",

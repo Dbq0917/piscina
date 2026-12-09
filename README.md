@@ -202,6 +202,47 @@ const piscina = new Piscina({
 })();
 ```
 
+When a queued task is aborted, Piscina removes it from its queue. When a
+running task is aborted, the returned promise rejects immediately and the
+pool releases the worker slot. JavaScript cannot interrupt a synchronous
+CPU-bound handler while it is executing, so handlers that do not cooperate
+with cancellation cause Piscina to terminate that Worker thread and start a
+replacement; the pool keeps serving subsequent tasks.
+
+Handlers may accept an optional second `context` argument containing an
+`AbortSignal`. A handler that declares this second parameter receives the
+signal and can check it at graph/chunk boundaries, allowing cooperative
+tasks to stop on the same Worker thread:
+
+```js
+module.exports = async function renderGraph(input, context) {
+  for (const chunk of input.chunks) {
+    if (context.signal.aborted) {
+      const error = new Error('Graph task canceled');
+      error.name = 'AbortError';
+      throw error;
+    }
+    await renderChunk(chunk);
+  }
+  return { rendered: input.chunks.length };
+};
+```
+
+Piscina sends the abort to the Worker for cancellation-aware handlers and
+waits briefly for the handler to settle. If it does not stop in time, the
+usual terminate-and-replace path guarantees that the slot is reclaimed.
+
+The cancellation load gate can be run with:
+
+```bash
+npm run benchmark:cancel
+```
+
+It checks a 20,000-task dispatch burst below 400 ms, running-cancel slot
+release below 20 ms, removal of 20,000 queued tasks, healthy reuse after
+forced cancellation, and same-thread reuse for a cooperative graph task.
+The JSON report is written to `artifacts/cancel-load-report.json`.
+
 ### Delaying Availability of Workers
 
 A worker thread will not be made available to process tasks until Piscina
@@ -463,9 +504,12 @@ Schedules a task to be run on a Worker thread.
     this is mandatory.
   - `name`: Optionally overrides the exported worker function used for the task.
   - `signal`: An [`AbortSignal`][] instance. If passed, this can be used to
-    cancel a task. If the task is already running, the corresponding `Worker`
-    thread will be stopped. Abortable tasks cannot share threads regardless
-    of the `concurrentTasksPerWorker` options.
+    cancel a task. A queued task is removed from the queue; a running task
+    rejects immediately and releases its pool slot. Non-cooperative handlers
+    cause the corresponding `Worker` thread to be stopped and replaced, while
+    a handler with a second `context` argument receives `context.signal` and
+    may stop cooperatively on the same thread. Abortable tasks cannot share
+    threads regardless of the `concurrentTasksPerWorker` options.
 
 This returns a `Promise` for the return value of the (async) function call
 made to the function exported from `filename`. If the (async) function throws

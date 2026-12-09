@@ -70,6 +70,8 @@ export class TaskInfo extends AsyncResource implements Task {
     aborted = false;
     queued = false;
     donePublished = false;
+    doneCalled = false;
+    cancelWatchdog : NodeJS.Timeout | null = null;
     workerStartedAt : number | null = null;
     _abortListener: (() => void) = () => { this.aborted = true; };
     _abortCleaner: (() => void) | null = null;
@@ -131,6 +133,11 @@ export class TaskInfo extends AsyncResource implements Task {
     onResponse(_result: any) {}
 
     done (err : Error | null, result? : any) : void {
+      if (this.doneCalled) {
+        return;
+      }
+      this.doneCalled = true;
+
       // If an abort signal was used, remove the listener from it when
       // done to make sure we do not accidentally leak. Do it first: the
       // callback publishes piscina:task:done, and a subscriber that aborts

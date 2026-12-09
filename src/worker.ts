@@ -2,6 +2,7 @@ import { parentPort, MessagePort, receiveMessageOnPort, workerData } from 'node:
 import { pathToFileURL } from 'node:url';
 
 import type {
+  PiscinaTaskContext,
   ReadyMessage,
   RequestMessage,
   ResponseMessage,
@@ -15,7 +16,10 @@ import {
 } from './symbols';
 import {
   READY,
+  CANCEL_TASK_MESSAGE,
+  HANDLER_READY_MESSAGE,
   commonState,
+  isCancellationAwareHandler,
   isMovable
 } from './common';
 
@@ -99,16 +103,16 @@ parentPort!.on('message', async (message: StartupMessage) => {
   }
 
   try {
-    if (filename != null) {
-      await getHandler(filename, name);
-    }
+    const startupHandler = filename != null ? await getHandler(filename, name) : null;
+
+    reportHandlerReady(filename, name, startupHandler);
 
     const readyMessage : ReadyMessage = { [READY]: true };
     useAtomics = useAtomics !== false && message.atomics !== 'disabled';
     useAsyncAtomics = useAtomics !== false && (useAsyncAtomics || message.atomics === 'async');
     parentPort!.postMessage(readyMessage);
 
-    port.on('message', onMessage.bind(null, port, sharedBuffer));
+    port.on('message', onPortMessage.bind(null, port, sharedBuffer));
     if (useAtomics) {
       const res = atomicsWaitLoop(port, sharedBuffer);
 
@@ -121,6 +125,47 @@ parentPort!.on('message', async (message: StartupMessage) => {
 
 let currentTasks : number = 0;
 let lastSeenRequestCount : number = 0;
+const taskAbortControllers = new Map<string, AbortController>();
+const reportedHandlerCapabilities = new Set<string>();
+
+function reportHandlerReady (
+  filename : string | null,
+  name : string,
+  handler : Function | null
+) : void {
+  if (filename == null) {
+    return;
+  }
+  const cacheKey = `${filename}/${name}`;
+  if (reportedHandlerCapabilities.has(cacheKey)) {
+    return;
+  }
+  reportedHandlerCapabilities.add(cacheKey);
+  parentPort?.postMessage({
+    type: HANDLER_READY_MESSAGE,
+    filename,
+    name,
+    cancellationSupported: isCancellationAwareHandler(handler)
+  });
+}
+
+type PortMessage = RequestMessage | {
+  type: typeof CANCEL_TASK_MESSAGE;
+  taskId: string;
+};
+
+function onPortMessage (
+  port : MessagePort,
+  sharedBuffer : Int32Array,
+  message : PortMessage
+) : void {
+  if ('type' in message && message.type === CANCEL_TASK_MESSAGE) {
+    taskAbortControllers.get(message.taskId)?.abort();
+    return;
+  }
+
+  onTaskMessage(port, sharedBuffer, message as RequestMessage);
+}
 
 function atomicsWaitLoop (port : MessagePort, sharedBuffer : Int32Array) {
   // This function is entered either after receiving the startup message, or
@@ -147,12 +192,13 @@ function atomicsWaitLoop (port : MessagePort, sharedBuffer : Int32Array) {
       // to avoid race conditions.
       let entry;
       while ((entry = receiveMessageOnPort(port)) != null) {
-        onMessage(port, sharedBuffer, entry.message);
+        onPortMessage(port, sharedBuffer, entry.message);
       }
     }) : null;
     /* c8 ignore stop */
   }
 
+  // eslint-disable-next-line no-unmodified-loop-condition
   while (currentTasks === 0) {
     // Check whether there are new messages by testing whether the current
     // number of requests posted by the parent thread matches the number of
@@ -166,14 +212,14 @@ function atomicsWaitLoop (port : MessagePort, sharedBuffer : Int32Array) {
     // to avoid race conditions.
     let entry;
     while ((entry = receiveMessageOnPort(port)) != null) {
-      onMessage(port, sharedBuffer, entry.message);
+      onPortMessage(port, sharedBuffer, entry.message);
     }
   }
 
   return null;
 }
 
-async function onMessage (
+async function onTaskMessage (
   port : MessagePort,
   sharedBuffer : Int32Array,
   message : RequestMessage) {
@@ -181,6 +227,8 @@ async function onMessage (
   const { taskId, task, filename, name } = message;
   let response : ResponseMessage;
   let transferList : any[] = [];
+  const abortController = new AbortController();
+  taskAbortControllers.set(taskId, abortController);
   // The parent only asks for this while piscina:task:done has subscribers.
   const startTime = message.reportStartTime === 1 ? process.hrtime.bigint() : null;
 
@@ -189,7 +237,9 @@ async function onMessage (
     if (handler === null) {
       throw new Error(`No handler function exported from ${filename}`);
     }
-    let result = await handler(task);
+    reportHandlerReady(filename, name, handler);
+    const taskContext : PiscinaTaskContext = { signal: abortController.signal };
+    let result = await handler(task, taskContext);
     if (isMovable(result)) {
       transferList = transferList.concat(result[kTransferable]);
       result = result[kValue];
@@ -221,7 +271,8 @@ async function onMessage (
       // It may be worth taking a look at the error cloning algorithm we
       // use in Node.js core here, it's quite a bit more flexible
       error: <Error>error,
-      startTime
+      startTime,
+      canceled: abortController.signal.aborted
     };
   }
   currentTasks--;
@@ -253,6 +304,7 @@ async function onMessage (
   } catch (error) {
     throwInNextTick(error as Error);
   }
+  taskAbortControllers.delete(taskId);
 }
 
 function throwInNextTick (error : Error) {

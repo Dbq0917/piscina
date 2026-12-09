@@ -7,6 +7,7 @@ import { Errors } from '../errors';
 import { TaskInfo } from '../task_queue';
 import { kFieldCount, kRequestCountField, kResponseCountField, kWorkerData } from '../symbols';
 import { taskDoneChannel } from '../diagnostics';
+import { CANCEL_TASK_MESSAGE } from '../common';
 
 import { AsynchronouslyCreatedResource, AsynchronouslyCreatedResourcePool } from './base';
 export * from './balancer';
@@ -39,6 +40,7 @@ export class WorkerInfo extends AsynchronouslyCreatedResource {
     onMessage : ResponseCallback;
     terminating = false;
     destroyed = false;
+    private readonly handlePortMessage : (message: ResponseMessage) => void;
     // When the Worker was first known to have booted: its READY message or
     // its first response, whichever was handled first. A task handed over
     // before then started no earlier than this; used when the Worker never
@@ -61,7 +63,8 @@ export class WorkerInfo extends AsynchronouslyCreatedResource {
       this.threadId = this.worker.threadId;
       this.port = port;
       this.onMessage = onMessage;
-      this.port.on('message', this._handleResponse.bind(this));
+      this.handlePortMessage = this._handleResponse.bind(this);
+      this.port.on('message', this.handlePortMessage);
       this.taskInfos = new Map();
       this.sharedBuffer = new Int32Array(
         new SharedArrayBuffer(kFieldCount * Int32Array.BYTES_PER_ELEMENT));
@@ -107,6 +110,7 @@ export class WorkerInfo extends AsynchronouslyCreatedResource {
 
       this.terminating = true;
       this.clearIdleTimeout();
+      this.port.off('message', this.handlePortMessage);
       this.worker.terminate();
       this.port.close();
       for (const taskInfo of this.taskInfos.values()) {
@@ -182,6 +186,18 @@ export class WorkerInfo extends AsynchronouslyCreatedResource {
         // This would mostly happen if e.g. message contains unserializable data
         // or transferList is invalid.
         taskInfo.done(<Error>err);
+        return false;
+      }
+    }
+
+    cancelTask (taskId : string) : boolean {
+      try {
+        this.port.postMessage({
+          type: CANCEL_TASK_MESSAGE,
+          taskId
+        });
+        return true;
+      } catch {
         return false;
       }
     }

@@ -13,6 +13,8 @@ import type {
   ResourceLimits,
   EnvSpecifier,
 } from './types';
+
+export type { PiscinaTaskContext } from './types';
 import {
   kQueueOptions,
   kTransferable,
@@ -54,6 +56,7 @@ import {
 } from './diagnostics';
 import {
   READY,
+  HANDLER_READY_MESSAGE,
   commonState,
   isTransferable,
   markMovable,
@@ -63,6 +66,7 @@ import {
 } from './common';
 const cpuParallelism : number = getAvailableParallelism();
 const kMaxTimerDelay = 2 ** 31 - 1;
+const kCooperativeCancelWatchdogMs = 100;
 
 function noop () : void {}
 
@@ -179,6 +183,7 @@ class ThreadPool {
   options : FilledOptions;
   taskQueue : TaskQueue;
   skipQueue : TaskInfo[] = [];
+  handlerCapabilities = new Map<string, boolean>();
   completed : number = 0;
   // Summed run time of completed tasks, in ms; feeds utilization.
   totalRunTime : number = 0;
@@ -322,17 +327,24 @@ class ThreadPool {
         this.workers.taskDone(workerInfo);
       }
 
-      
       if (taskInfo == null) { /* c8 ignore next */
-        const err = new Error(
-          `Unexpected message from Worker: ${inspect(message)}`);
-        this.publicInterface.emit('error', err);
+        // A response can arrive after an abort/crash path has retired the
+        // Worker and cleared its task map. That is expected cancellation
+        // traffic; do not turn it into a pool-level error or crash the process.
+        if (!workerInfo.destroyed && !workerInfo.terminating) {
+          const err = new Error(
+            `Unexpected message from Worker: ${inspect(message)}`);
+          this.publicInterface.emit('error', err);
+        }
       } else {
+        this._clearCancelWatchdog(taskInfo);
         taskInfo.workerStartedAt = workerStartedAt;
         // Wrap here: a PiscinaError's name and code don't survive postMessage().
         const error = message.serializationFailed === true
           ? Errors.Serialization(message.error)
-          : message.error;
+          : taskInfo.aborted
+            ? Errors.AbortError(taskInfo.abortSignal?.reason)
+            : message.error;
         taskInfo.done(error, result);
       }
 
@@ -359,6 +371,14 @@ class ThreadPool {
       if (message != null && typeof message === 'object' && message[READY]) {
         onWorkerReady();
         return
+      }
+
+      if (message?.type === HANDLER_READY_MESSAGE) {
+        this.handlerCapabilities.set(
+          `${message.filename ?? ''}\0${message.name ?? ''}`,
+          message.cancellationSupported === true
+        );
+        return;
       }
 
       onEventMessage.call(this, message);
@@ -642,6 +662,57 @@ class ThreadPool {
     this.taskQueue.remove(taskInfo);
   }
 
+  private _handlerCapabilityKey (taskInfo : TaskInfo) : string {
+    return `${taskInfo.filename}\0${taskInfo.name}`;
+  }
+
+  private _supportsCooperativeCancellation (taskInfo : TaskInfo) : boolean {
+    return this.handlerCapabilities.get(this._handlerCapabilityKey(taskInfo)) === true;
+  }
+
+  private _clearCancelWatchdog (taskInfo : TaskInfo) : void {
+    if (taskInfo.cancelWatchdog != null) {
+      clearTimeout(taskInfo.cancelWatchdog);
+      taskInfo.cancelWatchdog = null;
+    }
+  }
+
+  private _forceAbortRunningTask (
+    taskInfo : TaskInfo,
+    workerInfo : WorkerInfo,
+    abortError : Error
+  ) : void {
+    this._clearCancelWatchdog(taskInfo);
+    // Already running: stop the Worker this task is running on and replace the
+    // pool slot synchronously so queue accounting and capacity are released.
+    this._removeWorker(workerInfo, () => abortError);
+    this._ensureMinimumWorkers();
+  }
+
+  private _cancelRunningTask (taskInfo : TaskInfo, abortError : Error) : void {
+    const workerInfo = taskInfo.workerInfo;
+    if (workerInfo == null) {
+      return;
+    }
+
+    // Handlers that opt into the task context can observe the abort signal at
+    // checkpoints and finish without killing the thread. The watchdog keeps the
+    // guaranteed terminate-and-replace path for handlers that ignore it.
+    if (this._supportsCooperativeCancellation(taskInfo) &&
+        workerInfo.cancelTask(taskInfo.taskId)) {
+      taskInfo.cancelWatchdog = setTimeout(() => {
+        taskInfo.cancelWatchdog = null;
+        if (workerInfo.taskInfos.has(taskInfo.taskId) && !workerInfo.destroyed) {
+          this._forceAbortRunningTask(taskInfo, workerInfo, abortError);
+        }
+      }, kCooperativeCancelWatchdogMs);
+      taskInfo.cancelWatchdog.unref();
+      return;
+    }
+
+    this._forceAbortRunningTask(taskInfo, workerInfo, abortError);
+  }
+
   runTask (
     task : any,
     options : RunOptions<string>) : Promise<any> {
@@ -709,11 +780,9 @@ class ThreadPool {
 
         if (taskInfo.workerInfo != null) {
           // Call reject() first to make sure we always reject with the
-          // AbortError, not with an Error from the thread termination below.
+          // AbortError, not with an Error from the terminal worker path.
           reject(abortError);
-          // Already running: We cancel the Worker this is running on.
-          this._removeWorker(taskInfo.workerInfo, () => abortError);
-          this._ensureMinimumWorkers();
+          this._cancelRunningTask(taskInfo, abortError);
           return;
         }
 
@@ -842,6 +911,12 @@ class ThreadPool {
     while (this.taskQueue.size > 0) {
       const taskInfo : TaskInfo = this.taskQueue.shift() as TaskInfo;
       taskInfo.done(Errors.AbortError('pool is being destroyed'));
+    }
+
+    for (const workerInfo of this.workers) {
+      for (const taskInfo of workerInfo.taskInfos.values()) {
+        this._clearCancelWatchdog(taskInfo);
+      }
     }
 
     const exitEvents : Promise<any[]>[] = [];

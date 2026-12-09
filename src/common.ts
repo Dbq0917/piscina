@@ -1,10 +1,12 @@
 import { fileURLToPath, URL } from 'node:url';
 import { availableParallelism } from 'node:os';
 
-import { kMovable, kTransferable, kValue } from './symbols';
+import { kCancellationAware, kMovable, kTransferable, kValue } from './symbols';
 
 // States whether the worker is ready to receive tasks
 export const READY = '_WORKER_READY';
+export const HANDLER_READY_MESSAGE = '_PISCINA_HANDLER_READY';
+export const CANCEL_TASK_MESSAGE = '_PISCINA_CANCEL_TASK';
 
 /**
  * True if the object implements the Transferable interface
@@ -58,6 +60,14 @@ export function maybeFileURLToPath (filename : string) : string {
 
 export function getAvailableParallelism () : number {
   return availableParallelism();
+}
+
+export function isCancellationAwareHandler (handler: unknown): boolean {
+  if (typeof handler !== 'function') {
+    return false;
+  }
+  return handler.length >= 2 ||
+    (handler as { [kCancellationAware]?: boolean })[kCancellationAware] === true;
 }
 
 // Copy own properties onto a prototype-less object, so that options are never

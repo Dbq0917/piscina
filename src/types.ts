@@ -20,6 +20,10 @@ export interface RequestMessage {
   reportStartTime: number
 }
 
+export interface PiscinaTaskContext {
+  readonly signal: AbortSignal
+}
+
 export interface ReadyMessage {
   [READY]: true
 }
@@ -34,6 +38,8 @@ export interface ResponseMessage {
   // Set when the worker could not post the task's result or error; `error`
   // then holds the DataCloneError.
   serializationFailed?: true
+  // Set when the task ended because its cooperative cancellation signal fired.
+  canceled?: boolean
 }
 export const commonState = {
   isWorkerThread: false,
