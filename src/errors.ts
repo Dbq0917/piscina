@@ -75,6 +75,14 @@ class WorkerIdleError extends PiscinaError {
   }
 }
 
+class WorkerMemoryError extends PiscinaError {
+  constructor() {
+    super('Worker was recycled after transferring a large payload');
+    this.name = 'WorkerMemoryError';
+    this.code = 'PISCINA_ERR_WORKER_MEMORY';
+  }
+}
+
 class PoolDestroyedError extends PiscinaError {
   constructor(cause?: unknown) {
     super('Pool was destroyed', cause === undefined ? undefined : { cause });
@@ -99,6 +107,7 @@ export const Errors = {
     new NoTaskQueueAvailableError(),
   CloseTimeout: () => new CloseTimeoutError(),
   WorkerIdle: () => new WorkerIdleError(),
+  WorkerMemory: () => new WorkerMemoryError(),
   PoolDestroyed: (cause?: unknown) => new PoolDestroyedError(cause),
   ValidationError: (msg: string) => new ValidationError(msg),
   Serialization: (cause: unknown) => new SerializationError(cause),

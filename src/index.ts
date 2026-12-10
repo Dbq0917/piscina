@@ -73,6 +73,9 @@ interface Options {
   maxThreads? : number,
   idleTimeout? : number,
   maxQueue? : number | 'auto',
+  autoTransferThreshold? : number,
+  warmThreads? : number,
+  recycleAfterBytes? : number,
   concurrentTasksPerWorker? : number,
   atomics? : 'sync' | 'async' | 'disabled',
   resourceLimits? : ResourceLimits,
@@ -96,6 +99,9 @@ interface FilledOptions extends Options {
   maxThreads : number,
   idleTimeout : number,
   maxQueue : number,
+  autoTransferThreshold : number,
+  warmThreads : number,
+  recycleAfterBytes : number,
   concurrentTasksPerWorker : number,
   atomics: Options['atomics'],
   taskQueue : TaskQueue,
@@ -130,6 +136,9 @@ const kDefaultOptions : FilledOptions = {
   maxThreads: cpuParallelism * 1.5,
   idleTimeout: 0,
   maxQueue: Infinity,
+  autoTransferThreshold: 2 * 1024 * 1024,
+  warmThreads: 1,
+  recycleAfterBytes: 64 * 1024 * 1024,
   concurrentTasksPerWorker: 1,
   atomics: 'sync',
   taskQueue: new ArrayTaskQueue(),
@@ -196,6 +205,7 @@ class ThreadPool {
   _onWorkerRemoved : () => void = noop;
   maxCapacity: number;
   balancer: PiscinaLoadBalancer;
+  warmThreadCount: number;
 
   constructor (publicInterface : Piscina, options : Options) {
     this.publicInterface = publicInterface;
@@ -210,15 +220,25 @@ class ThreadPool {
       maxQueue: 0,
     });
 
+    if (this.options.maxThreads <= 1) {
+      this.options.warmThreads = 0;
+    }
+
     // The >= and <= could be > and < but this way we get 100 % coverage 🙃
     if (options.maxThreads !== undefined &&
         this.options.minThreads >= options.maxThreads) {
-      this.options.minThreads = options.maxThreads;
+      this.options.minThreads = options.minThreads === undefined
+        ? 1
+        : options.maxThreads;
     }
     if (options.minThreads !== undefined &&
         this.options.maxThreads <= options.minThreads) {
       this.options.maxThreads = options.minThreads;
     }
+    this.warmThreadCount = Math.min(
+      this.options.warmThreads,
+      this.options.maxThreads
+    );
     if (options.maxQueue === 'auto') {
       this.options.maxQueue = this.options.maxThreads ** 2;
     } else {
@@ -244,6 +264,34 @@ class ThreadPool {
     while (this.workers.size < this.options.minThreads) {
       this._addNewWorker();
     }
+  }
+
+  _warmFloor () : number {
+    return Math.min(
+      Math.max(this.options.minThreads, this.warmThreadCount),
+      this.options.maxThreads
+    );
+  }
+
+  _ensureWarmWorkers () : void {
+    if (this.closingUp || this.destroying || this.closed) {
+      return;
+    }
+    const floor = this._warmFloor();
+    while (this.workers.size < floor) {
+      this._addNewWorker();
+    }
+  }
+
+  _promoteWarmReserve () : void {
+    if (this.warmThreadCount < this.options.maxThreads) {
+      this.warmThreadCount = this.options.maxThreads;
+    }
+  }
+
+  _needsMemoryRecycle (workerInfo : WorkerInfo) : boolean {
+    return this.options.recycleAfterBytes > 0 &&
+      workerInfo.transferredBytes >= this.options.recycleAfterBytes;
   }
 
   _addNewWorker () : void {
@@ -317,8 +365,14 @@ class ThreadPool {
       const taskInfo = workerInfo.popTask(taskId);
       const recycle = message.serializationFailed === true &&
         this.options.recycleWorkerOnSerializationError;
+      const memoryRecycle =
+        !recycle &&
+        workerInfo.currentUsage() === 0 &&
+        this.taskQueue.size === 0 &&
+        this.skipQueue.length === 0 &&
+        this._needsMemoryRecycle(workerInfo);
       // A Worker being recycled must not be handed its next task.
-      if (!recycle) {
+      if (!recycle && !memoryRecycle) {
         this.workers.taskDone(workerInfo);
       }
 
@@ -339,6 +393,10 @@ class ThreadPool {
       if (recycle) {
         this._removeWorker(workerInfo, () => Errors.Serialization(message.error));
         this._ensureMinimumWorkers();
+      } else if (memoryRecycle) {
+        this._promoteWarmReserve();
+        this._removeWorker(workerInfo, Errors.WorkerMemory);
+        this._ensureWarmWorkers();
       }
 
       this._processPendingMessages();
@@ -572,9 +630,7 @@ class ThreadPool {
       return;
     }
 
-    // If more workers than minThreads, we can remove idle workers
-    if (workerInfo.currentUsage() === 0 &&
-        this.workers.size > this.options.minThreads) {
+    if (workerInfo.currentUsage() === 0) {
       workerInfo.setIdleTimeout(() => {
         // Exit early - we can't safely remove the worker as there is workload in the middle.
         // Once task is exited, timeout will be set once more for tearing up idle worker
@@ -582,8 +638,16 @@ class ThreadPool {
           return;
         }
 
-        if (this.workers.size > this.options.minThreads) {
+        if (this.workers.size > this._warmFloor()) {
+          if (this._needsMemoryRecycle(workerInfo)) {
+            this._promoteWarmReserve();
+          }
           this._removeWorker(workerInfo, Errors.WorkerIdle);
+          this._ensureWarmWorkers();
+        } else if (this._needsMemoryRecycle(workerInfo)) {
+          this._promoteWarmReserve();
+          this._removeWorker(workerInfo, Errors.WorkerMemory);
+          this._ensureWarmWorkers();
         }
       }, this.options.idleTimeout);
     }
@@ -684,7 +748,8 @@ class ThreadPool {
       filename,
       name,
       abortSignal: signal ?? null,
-      triggerAsyncId: this.publicInterface.asyncResource.asyncId()
+      triggerAsyncId: this.publicInterface.asyncResource.asyncId(),
+      autoTransferThreshold: this.options.autoTransferThreshold
     },
     (err : Error | null, result : any) => {
         this.completed++;
@@ -970,6 +1035,20 @@ export default class Piscina<Exports extends Record<string, (payload: any) => an
         opts.maxQueue !== 'auto' &&
           (typeof opts.maxQueue !== 'number' || opts.maxQueue < 0)) {
       throw Errors.ValidationError('options.maxQueue must be a non-negative integer');
+    }
+    if (opts.autoTransferThreshold != null &&
+        (typeof opts.autoTransferThreshold !== 'number' ||
+         opts.autoTransferThreshold < 0)) {
+      throw Errors.ValidationError('options.autoTransferThreshold must be a non-negative number');
+    }
+    if (opts.warmThreads != null &&
+        (typeof opts.warmThreads !== 'number' || opts.warmThreads < 0)) {
+      throw Errors.ValidationError('options.warmThreads must be a non-negative integer');
+    }
+    if (opts.recycleAfterBytes != null &&
+        (typeof opts.recycleAfterBytes !== 'number' ||
+         opts.recycleAfterBytes < 0)) {
+      throw Errors.ValidationError('options.recycleAfterBytes must be a non-negative number');
     }
     if (opts.concurrentTasksPerWorker != null &&
         (typeof opts.concurrentTasksPerWorker !== 'number' ||

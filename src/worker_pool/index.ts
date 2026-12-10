@@ -44,6 +44,7 @@ export class WorkerInfo extends AsynchronouslyCreatedResource {
     // before then started no earlier than this; used when the Worker never
     // reports the task's start (it was aborted or crashed).
     bootedAt : number | null = null;
+    transferredBytes : number = 0;
     // threadId reads as -1 once the thread exits, which is when an exit
     // removes the Worker; keep the original for its interface.
     threadId : number;
@@ -120,6 +121,7 @@ export class WorkerInfo extends AsynchronouslyCreatedResource {
     }
 
     setIdleTimeout (handler: (_: void) => void, ms: number, ...args: any[]) : void {
+      this.clearIdleTimeout();
       // @ts-expect-error - referring to node.js timers
       this.idleTimeout = setTimeout(handler, ms, ...args).unref();
     }
@@ -168,7 +170,8 @@ export class WorkerInfo extends AsynchronouslyCreatedResource {
 
       try {
         this.port.postMessage(message, taskInfo.transferList as Transferable[]);
-        queueMicrotask(() => this.clearIdleTimeout())
+        this.clearIdleTimeout();
+        this.transferredBytes += taskInfo.transferredByteLength;
         taskInfo.workerInfo = this;
         this.taskInfos.set(taskInfo.taskId, taskInfo);
         this.ref();
